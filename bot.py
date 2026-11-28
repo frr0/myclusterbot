@@ -14,6 +14,8 @@ import subprocess
 import html
 import logging
 import fcntl
+import re
+import stat
 from typing import Dict, Any, List, Optional
 
 logging.basicConfig(
@@ -30,6 +32,12 @@ def load_config() -> dict:
     if not os.path.exists(CONFIG_PATH):
         logger.error(f"Config file not found at {CONFIG_PATH}")
         sys.exit(1)
+    mode = os.stat(CONFIG_PATH).st_mode
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        logger.warning(
+            f"{CONFIG_PATH} è accessibile da altri utenti (permessi {oct(mode & 0o777)}). "
+            f"Contiene il token del bot: esegui 'chmod 600 {CONFIG_PATH}'."
+        )
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -40,6 +48,58 @@ ALLOWED_USER_IDS = set(int(uid) for uid in CONFIG.get("allowed_user_ids", []))
 SERVER_LAN_IP = CONFIG.get("server_lan_ip", "192.168.1.100")
 SERVER_TAILSCALE_IP = CONFIG.get("server_tailscale_ip", "100.x.y.z")
 DEFAULT_NAMESPACE = CONFIG.get("default_namespace", "homelab")
+# Optional kubeconfig for a dedicated, least-privilege ServiceAccount (see rbac.yaml).
+KUBECONFIG_PATH = os.path.expanduser(CONFIG.get("kubeconfig", "")) if CONFIG.get("kubeconfig") else ""
+if KUBECONFIG_PATH and not os.path.isfile(KUBECONFIG_PATH):
+    logger.error(f"kubeconfig non trovato: {KUBECONFIG_PATH} (vedi rbac.yaml e README)")
+elif KUBECONFIG_PATH and os.stat(KUBECONFIG_PATH).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+    logger.warning(f"{KUBECONFIG_PATH} è accessibile da altri utenti: esegui 'chmod 600 {KUBECONFIG_PATH}'.")
+elif not KUBECONFIG_PATH:
+    logger.warning("Nessun 'kubeconfig' dedicato in config.json: kubectl userà le tue credenziali "
+                   "(probabilmente admin). Consigliato un ServiceAccount con permessi minimi (rbac.yaml).")
+# Namespaces the bot is allowed to read. Anything else is rejected.
+ALLOWED_NAMESPACES = list(dict.fromkeys(
+    [DEFAULT_NAMESPACE] + list(CONFIG.get("allowed_namespaces", ["kube-system", "argocd"]))
+))
+# Seconds a confirmation button stays valid for destructive bulk actions.
+CONFIRM_TTL = 60
+
+# Kubernetes resource names (RFC 1123 label/subdomain). Validating user input
+# prevents argument injection into kubectl (e.g. values starting with "-").
+K8S_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def is_valid_k8s_name(name: str) -> bool:
+    return bool(name) and K8S_NAME_RE.match(name) is not None
+
+
+def esc(value: Any) -> str:
+    return html.escape(str(value))
+
+
+_REDACT_PATTERNS = [
+    # key=value / key: value for common secret-ish keys
+    (re.compile(
+        r"(?i)\b([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|"
+        r"access[_-]?key|private[_-]?key|client[_-]?secret|session|cookie|credential)[\w.-]*)"
+        r"(\"?\s*[:=]\s*\"?)([^\s\"',;&]+)"
+    ), r"\1\2[REDACTED]"),
+    # Authorization headers
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
+    # Credentials embedded in URLs: scheme://user:pass@host
+    (re.compile(r"(://[^/\s:@]+:)[^/\s@]+@"), r"\1[REDACTED]@"),
+    # JWTs
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"), "[REDACTED_JWT]"),
+    # Telegram bot tokens
+    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED_TG_TOKEN]"),
+]
+
+
+def redact(text: str) -> str:
+    """Best-effort removal of secrets from text before it leaves the server."""
+    for pattern, repl in _REDACT_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
 
 # Known Web Applications & their ports
 KNOWN_WEBAPPS = [
@@ -151,7 +211,10 @@ def answer_callback_query(callback_query_id: str, text: Optional[str] = None):
 # ==============================================================================
 
 def run_kubectl(args: List[str], timeout: int = 15) -> tuple[int, str]:
-    cmd = ["kubectl"] + args
+    cmd = ["kubectl"]
+    if KUBECONFIG_PATH:
+        cmd += ["--kubeconfig", KUBECONFIG_PATH]
+    cmd += args
     try:
         proc = subprocess.run(
             cmd,
@@ -224,7 +287,7 @@ def get_main_menu_markup() -> dict:
     }
 
 
-def view_power_menu() -> tuple[str, dict]:
+def view_power_menu(status: str = "") -> tuple[str, dict]:
     """Interactive Power Management (Turn ON/OFF all or individual apps)."""
     current_reps = get_homelab_deployment_replicas()
     
@@ -238,6 +301,8 @@ def view_power_menu() -> tuple[str, dict]:
         "• <b>Accendi Tutto</b>: Riporta a 1 replica tutte le app.",
         "• Clicca sui singoli pulsanti per accendere (⚪) o spegnere (🟢).\n"
     ]
+    if status:
+        lines.append(status + "\n")
 
     buttons = [
         [
@@ -278,7 +343,7 @@ def handle_power_action(action: str, target: str, target_state: Optional[str] = 
     if action == "all":
         if target == "off":
             ret, out = run_kubectl(["scale", "deployment", "--all", "-n", DEFAULT_NAMESPACE, "--replicas=0"])
-            return "🛑 <b>Tutti i servizi dell'Homelab sono stati spenti (0 repliche).</b>" if ret == 0 else f"❌ Errore: {out}"
+            return "🛑 <b>Tutti i servizi dell'Homelab sono stati spenti (0 repliche).</b>" if ret == 0 else f"❌ Errore: {esc(out)}"
         elif target == "on":
             # Turn on all deployments (excluding garmin-fetch-data if user wants to keep it separate, or including all)
             core_deps = [
@@ -288,24 +353,28 @@ def handle_power_action(action: str, target: str, target_state: Optional[str] = 
                 "influxdb", "prometheus"
             ]
             ret, out = run_kubectl(["scale", "deployment"] + core_deps + ["-n", DEFAULT_NAMESPACE, "--replicas=1"])
-            return "🟢 <b>Tutte le web app e i database sono stati accesi (1 replica)!</b>" if ret == 0 else f"❌ Errore: {out}"
+            return "🟢 <b>Tutte le web app e i database sono stati accesi (1 replica)!</b>" if ret == 0 else f"❌ Errore: {esc(out)}"
 
     elif action == "toggle":
         group = APP_GROUPS.get(target)
         if not group:
             return "App non trovata."
+        if target_state not in ("on", "off"):
+            return "Stato non valido."
         replicas = "1" if target_state == "on" else "0"
         deps = group["deps"]
         scale_args = ["scale", "deployment"] + deps + ["-n", DEFAULT_NAMESPACE, f"--replicas={replicas}"]
         ret, out = run_kubectl(scale_args)
         status_word = "acceso 🟢" if replicas == "1" else "spento ⚪"
-        return f"✅ <b>{group['label']}</b> è stato {status_word}!" if ret == 0 else f"❌ Errore: {out}"
+        return f"✅ <b>{group['label']}</b> è stato {status_word}!" if ret == 0 else f"❌ Errore: {esc(out)}"
 
     return "Azione sconosciuta."
 
 
 def view_pods(namespace: Optional[str] = None) -> tuple[str, dict]:
     ns = namespace or DEFAULT_NAMESPACE
+    if not is_valid_k8s_name(ns) or ns not in ALLOWED_NAMESPACES:
+        return "❌ Namespace non consentito.", get_main_menu_markup()
     ret, out = run_kubectl(["get", "pods", "-n", ns, "-o", "json"])
     if ret != 0:
         return f"❌ <b>Errore nel recupero pod:</b>\n<pre>{html.escape(out)}</pre>", get_main_menu_markup()
@@ -317,9 +386,9 @@ def view_pods(namespace: Optional[str] = None) -> tuple[str, dict]:
         return f"❌ Errore parsing JSON: {e}", get_main_menu_markup()
 
     if not items:
-        return f"Nessun pod in esecuzione nel namespace <code>{ns}</code> (tutti spenti).", get_main_menu_markup()
+        return f"Nessun pod in esecuzione nel namespace <code>{esc(ns)}</code> (tutti spenti).", get_main_menu_markup()
 
-    lines = [f"📊 <b>Pod Kubernetes</b> (Namespace: <code>{ns}</code>)\n"]
+    lines = [f"📊 <b>Pod Kubernetes</b> (Namespace: <code>{esc(ns)}</code>)\n"]
     for pod in items:
         pname = pod["metadata"]["name"]
         phase = pod.get("status", {}).get("phase", "Unknown")
@@ -343,11 +412,7 @@ def view_pods(namespace: Optional[str] = None) -> tuple[str, dict]:
 
     markup = {
         "inline_keyboard": [
-            [
-                {"text": "🏠 Homelab", "callback_data": "pods_ns:homelab"},
-                {"text": "⚙️ Kube-System", "callback_data": "pods_ns:kube-system"},
-                {"text": "🐙 ArgoCD", "callback_data": "pods_ns:argocd"}
-            ],
+            [{"text": n, "callback_data": f"pods_ns:{n}"} for n in ALLOWED_NAMESPACES[:4]],
             [{"text": "🔄 Aggiorna", "callback_data": f"pods_ns:{ns}"}, {"text": "⬅️ Menu", "callback_data": "menu_main"}]
         ]
     }
@@ -421,7 +486,7 @@ def view_apps() -> tuple[str, dict]:
 def view_deployments_list(action: str) -> tuple[str, dict]:
     ret, out = run_kubectl(["get", "deployments", "-n", DEFAULT_NAMESPACE, "-o", "jsonpath={.items[*].metadata.name}"])
     if ret != 0 or not out.strip():
-        return f"❌ Errore nel recupero deployment: {out}", get_main_menu_markup()
+        return f"❌ Errore nel recupero deployment: {esc(out)}", get_main_menu_markup()
 
     deps = sorted(out.strip().split())
     buttons = []
@@ -443,27 +508,43 @@ def view_deployments_list(action: str) -> tuple[str, dict]:
 
 
 def view_events() -> tuple[str, dict]:
-    ret, out = run_kubectl(["get", "events", "-A", "--sort-by=.lastTimestamp"])
-    if ret != 0:
-        return f"❌ Errore lettura eventi: {out}", get_main_menu_markup()
+    events = []
+    errors = []
+    for ns in ALLOWED_NAMESPACES:
+        ret, out = run_kubectl(["get", "events", "-n", ns, "-o", "json"])
+        if ret != 0:
+            errors.append(f"{ns}: {out[:150]}")
+            continue
+        try:
+            items = json.loads(out).get("items", [])
+        except Exception:
+            errors.append(f"{ns}: output non valido")
+            continue
+        for ev in items:
+            ts = ev.get("lastTimestamp") or ev.get("eventTime") or ev.get("metadata", {}).get("creationTimestamp") or ""
+            obj = ev.get("involvedObject", {})
+            line = f"{ns} {ev.get('type', '')} {ev.get('reason', '')} {obj.get('kind', '')}/{obj.get('name', '')}: {ev.get('message', '')}"
+            events.append((ts, ev.get("type", ""), redact(line)))
 
-    raw_lines = [l for l in out.strip().split("\n") if l.strip()]
-    if len(raw_lines) <= 1:
+    if not events and errors:
+        return "❌ Errore lettura eventi:\n" + "\n".join(esc(e) for e in errors), get_main_menu_markup()
+    if not events:
         return "✅ <b>Nessun evento registrato nel cluster.</b>", get_main_menu_markup()
 
-    warn_lines = [l for l in raw_lines[1:] if "Warning" in l]
-    recent_lines = raw_lines[-10:] if len(raw_lines) > 10 else raw_lines[1:]
+    events.sort(key=lambda e: e[0])
+    warn_lines = [e[2] for e in events if e[1] == "Warning"]
+    recent_lines = [e[2] for e in events]
 
     msg = ["⚠️ <b>Eventi Recenti del Cluster</b>\n"]
     if warn_lines:
         msg.append("<b>Avvisi (Warnings):</b>")
         for w in warn_lines[-6:]:
-            msg.append(f"• <code>{html.escape(w[:120])}</code>")
+            msg.append(f"• <code>{esc(w[:160])}</code>")
         msg.append("")
 
     msg.append("<b>Ultimi Eventi Generali:</b>")
     for r in recent_lines[-6:]:
-        msg.append(f"• <code>{html.escape(r[:120])}</code>")
+        msg.append(f"• <code>{esc(r[:160])}</code>")
 
     markup = {
         "inline_keyboard": [
@@ -476,7 +557,7 @@ def view_events() -> tuple[str, dict]:
 def view_nodes() -> tuple[str, dict]:
     ret, out = run_kubectl(["get", "nodes", "-o", "wide"])
     if ret != 0:
-        return f"❌ Errore nodo: {out}", get_main_menu_markup()
+        return f"❌ Errore nodo: {esc(out)}", get_main_menu_markup()
 
     ret_ver, out_ver = run_kubectl(["version", "--short"])
     version_text = out_ver if ret_ver == 0 else ""
@@ -508,7 +589,14 @@ def handle_callback(cb: dict):
     msg_id = msg.get("message_id")
 
     if from_id not in ALLOWED_USER_IDS:
+        logger.warning(f"Unauthorized callback from user_id={from_id}")
         answer_callback_query(cb_id, "⛔ Non autorizzato")
+        return
+
+    # Only operate inside the authorized user's private chat, so cluster data
+    # is never posted to groups the bot may have been added to.
+    if msg.get("chat", {}).get("type") != "private" or chat_id != from_id:
+        answer_callback_query(cb_id, "⛔ Usa il bot in chat privata")
         return
 
     answer_callback_query(cb_id)
@@ -520,18 +608,42 @@ def handle_callback(cb: dict):
         edit_message(chat_id, msg_id, text, markup)
     elif data.startswith("power:"):
         parts = data.split(":")
-        sub_action = parts[1]
-        if sub_action == "all":
+        sub_action = parts[1] if len(parts) > 1 else ""
+        if sub_action == "all" and len(parts) == 3 and parts[2] in ("on", "off"):
+            # Bulk actions require an explicit, short-lived confirmation.
             state = parts[2]
+            word = "SPEGNERE" if state == "off" else "ACCENDERE"
+            confirm_markup = {"inline_keyboard": [[
+                {"text": f"✅ Conferma ({word} tutto)", "callback_data": f"power:confirm:{state}:{int(time.time())}"},
+                {"text": "❌ Annulla", "callback_data": "menu_power"},
+            ]]}
+            edit_message(
+                chat_id, msg_id,
+                f"⚠️ <b>Confermi di voler {word} tutti i servizi?</b>\n"
+                f"La conferma scade tra {CONFIRM_TTL} secondi.",
+                confirm_markup,
+            )
+        elif sub_action == "confirm" and len(parts) == 4 and parts[2] in ("on", "off"):
+            state = parts[2]
+            try:
+                issued = int(parts[3])
+            except ValueError:
+                issued = 0
+            if not (0 <= time.time() - issued <= CONFIRM_TTL):
+                text, markup = view_power_menu("⌛ Conferma scaduta, riprova.")
+                edit_message(chat_id, msg_id, text, markup)
+                return
+            logger.info(f"user_id={from_id} confirmed power all -> {state}")
             edit_message(chat_id, msg_id, f"⏳ Esecuzione in corso (All -> {state})...")
-            handle_power_action("all", state)
-            text, markup = view_power_menu()
+            result = handle_power_action("all", state)
+            text, markup = view_power_menu(result)
             edit_message(chat_id, msg_id, text, markup)
-        elif sub_action == "toggle":
+        elif sub_action == "toggle" and len(parts) == 4:
             target = parts[2]
             target_state = parts[3]
-            handle_power_action("toggle", target, target_state)
-            text, markup = view_power_menu()
+            logger.info(f"user_id={from_id} power toggle {target} -> {target_state}")
+            result = handle_power_action("toggle", target, target_state)
+            text, markup = view_power_menu(result)
             edit_message(chat_id, msg_id, text, markup)
     elif data == "menu_pods" or data.startswith("pods_ns:"):
         ns = data.split(":", 1)[1] if ":" in data else DEFAULT_NAMESPACE
@@ -548,6 +660,10 @@ def handle_callback(cb: dict):
         edit_message(chat_id, msg_id, text, markup)
     elif data.startswith("restart:"):
         dep = data.split(":", 1)[1]
+        if not is_valid_k8s_name(dep):
+            edit_message(chat_id, msg_id, "❌ Nome deployment non valido.", get_main_menu_markup())
+            return
+        logger.info(f"user_id={from_id} rollout restart {dep}")
         edit_message(chat_id, msg_id, f"⏳ Riavvio in corso per <code>{html.escape(dep)}</code>...")
         ret, out = run_kubectl(["rollout", "restart", f"deployment/{dep}", "-n", DEFAULT_NAMESPACE])
         res_text = f"✅ <b>Riavviato {html.escape(dep)}</b> con successo!" if ret == 0 else f"❌ <b>Errore riavvio {html.escape(dep)}:</b>\n<pre>{html.escape(out)}</pre>"
@@ -557,10 +673,13 @@ def handle_callback(cb: dict):
         edit_message(chat_id, msg_id, text, markup)
     elif data.startswith("logs:"):
         dep = data.split(":", 1)[1]
+        if not is_valid_k8s_name(dep):
+            edit_message(chat_id, msg_id, "❌ Nome deployment non valido.", get_main_menu_markup())
+            return
         edit_message(chat_id, msg_id, f"⏳ Recupero log per <code>{html.escape(dep)}</code>...")
         ret, out = run_kubectl(["logs", f"deployment/{dep}", "-n", DEFAULT_NAMESPACE, "--tail=35"])
         log_content = out if out.strip() else "(Nessun log recente disponibile)"
-        res_text = f"📜 <b>Log recenti: {html.escape(dep)}</b>\n\n<pre>{html.escape(log_content[:3500])}</pre>"
+        res_text = f"📜 <b>Log recenti: {html.escape(dep)}</b>\n\n<pre>{esc(redact(log_content)[-3500:])}</pre>"
         markup = {
             "inline_keyboard": [
                 [{"text": "🔄 Aggiorna Log", "callback_data": f"logs:{dep}"}],
@@ -583,8 +702,13 @@ def handle_message(msg: dict):
     text = (msg.get("text") or "").strip()
 
     if user_id not in ALLOWED_USER_IDS:
+        # Stay silent: replying would confirm the bot exists and lets anyone
+        # make it send messages.
         logger.warning(f"Unauthorized access attempt from user_id={user_id} (@{from_user.get('username')})")
-        send_message(chat_id, "⛔ <b>Accesso non autorizzato.</b>")
+        return
+
+    if msg.get("chat", {}).get("type") != "private" or chat_id != user_id:
+        logger.warning(f"Ignoring message from user_id={user_id} outside private chat (chat_id={chat_id})")
         return
 
     cmd = text.split()[0].lower() if text else ""
@@ -616,8 +740,12 @@ def handle_message(msg: dict):
     elif cmd == "/restart":
         if args:
             dep = args[0]
+            if not is_valid_k8s_name(dep):
+                send_message(chat_id, "❌ Nome deployment non valido.")
+                return
+            logger.info(f"user_id={user_id} rollout restart {dep}")
             ret, out = run_kubectl(["rollout", "restart", f"deployment/{dep}", "-n", DEFAULT_NAMESPACE])
-            res = f"✅ <b>Riavviato {html.escape(dep)}</b>!" if ret == 0 else f"❌ Errore: {out}"
+            res = f"✅ <b>Riavviato {html.escape(dep)}</b>!" if ret == 0 else f"❌ Errore: {esc(out)}"
             send_message(chat_id, res)
         else:
             body, markup = view_deployments_list(action="restart")
@@ -625,8 +753,11 @@ def handle_message(msg: dict):
     elif cmd == "/logs":
         if args:
             dep = args[0]
+            if not is_valid_k8s_name(dep):
+                send_message(chat_id, "❌ Nome deployment non valido.")
+                return
             ret, out = run_kubectl(["logs", f"deployment/{dep}", "-n", DEFAULT_NAMESPACE, "--tail=40"])
-            send_message(chat_id, f"📜 <b>Log: {html.escape(dep)}</b>\n<pre>{html.escape(out[:3500])}</pre>")
+            send_message(chat_id, f"📜 <b>Log: {html.escape(dep)}</b>\n<pre>{esc(redact(out)[-3500:])}</pre>")
         else:
             body, markup = view_deployments_list(action="logs")
             send_message(chat_id, body, markup)
@@ -659,27 +790,45 @@ def handle_message(msg: dict):
 # ==============================================================================
 
 def acquire_single_instance_lock():
-    lock_file = "/tmp/cluster-bot.lock"
+    # Use the per-user runtime dir (mode 0700) instead of world-writable /tmp,
+    # avoiding symlink attacks that could make us truncate arbitrary files.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or BASE_DIR
+    lock_file = os.path.join(runtime_dir, "cluster-bot.lock")
     try:
-        lock_fd = open(lock_file, "a+")
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_fd = os.fdopen(fd, "a+")
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         lock_fd.seek(0)
         lock_fd.truncate()
         lock_fd.write(str(os.getpid()))
         lock_fd.flush()
         return lock_fd
-    except (BlockingIOError, IOError):
+    except BlockingIOError:
         print("\n" + "=" * 65)
         print("💡 [AVVISO] cluster-bot è GIÀ attivo in background via systemd!")
         print("=" * 65)
         print("Non serve tenerlo aperto nel terminale: puoi già usare")
-        print("il bot direttamente nella chat di Telegram (@myclusterremotebot)!\n")
+        print("il bot direttamente nella sua chat di Telegram!\n")
         print("• Per seguire i log in tempo reale:")
         print("  journalctl --user -u cluster-bot.service -f\n")
         print("• Per riavviarlo:")
         print("  systemctl --user restart cluster-bot.service\n")
         print("=" * 65 + "\n")
         sys.exit(0)
+    except OSError as e:
+        logger.error(f"Impossibile creare il file di lock {lock_file}: {e}")
+        sys.exit(1)
+
+
+def drop_pending_updates() -> int:
+    """Discard updates queued while the bot was offline so stale commands
+    (e.g. a bulk power-off) are not replayed on startup."""
+    res = api_call("getUpdates", {"offset": -1, "timeout": 0})
+    if res and res.get("ok") and res.get("result"):
+        last = res["result"][-1]["update_id"]
+        logger.info("Scartati i comandi in coda ricevuti mentre il bot era offline.")
+        return last
+    return 0
 
 
 def main():
@@ -705,6 +854,11 @@ def main():
         logger.info(f"Connesso con successo come @{bot_info.get('username')} (ID: {bot_info.get('id')})")
     else:
         logger.error("Impossibile connettersi alle API di Telegram con il token fornito.")
+
+    if not ALLOWED_USER_IDS:
+        logger.warning("Nessun allowed_user_ids configurato: il bot ignorerà tutti i messaggi.")
+
+    last_update_id = drop_pending_updates()
 
     while True:
         try:

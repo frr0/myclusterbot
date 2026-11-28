@@ -14,5 +14,5 @@ ENV/
 
 # Logs & temp files
 *.log
-/tmp/cluster-bot.lock
+cluster-bot.lock
 .DS_Store
