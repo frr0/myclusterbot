@@ -15,5 +15,9 @@ RestartSec=5
 StandardOutput=journal
 StandardError=journal
 
+# Hardening
+UMask=0077
+NoNewPrivileges=true
+
 [Install]
 WantedBy=default.target

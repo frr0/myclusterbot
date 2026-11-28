@@ -5,5 +5,7 @@
   ],
   "server_lan_ip": "192.168.1.100",
   "server_tailscale_ip": "100.x.y.z",
-  "default_namespace": "homelab"
+  "default_namespace": "homelab",
+  "allowed_namespaces": ["kube-system", "argocd"],
+  "kubeconfig": "~/.kube/cluster-bot.kubeconfig"
 }

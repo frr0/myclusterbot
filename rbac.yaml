@@ -1,0 +1,138 @@
+# Least-privilege identity for cluster-bot.
+# The bot only gets what its features need:
+#   - homelab:            list/scale/restart deployments, read pods/logs/events/metrics
+#   - kube-system/argocd: read pods and events
+#   - cluster:            read nodes and node metrics
+# Apply with:  kubectl apply -f rbac.yaml
+# If you change namespaces in config.json, update the RoleBindings below too.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cluster-bot
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-bot
+  namespace: cluster-bot
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-bot-token
+  namespace: cluster-bot
+  annotations:
+    kubernetes.io/service-account.name: cluster-bot
+type: kubernetes.io/service-account-token
+---
+# Operator permissions, only in the managed namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cluster-bot-operator
+  namespace: homelab
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch"]          # patch = rollout restart
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch", "update"]        # power on/off
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-bot-operator
+  namespace: homelab
+subjects:
+  - kind: ServiceAccount
+    name: cluster-bot
+    namespace: cluster-bot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cluster-bot-operator
+---
+# Read-only access to pods/events, bound per namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-bot-ns-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-bot-reader
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: cluster-bot
+    namespace: cluster-bot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-bot-ns-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-bot-reader
+  namespace: argocd
+subjects:
+  - kind: ServiceAccount
+    name: cluster-bot
+    namespace: cluster-bot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-bot-ns-reader
+---
+# Cluster-scoped read: nodes and node metrics only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-bot-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-bot-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: cluster-bot
+    namespace: cluster-bot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-bot-node-reader
